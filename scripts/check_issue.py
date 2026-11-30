@@ -46,6 +46,10 @@ from pathlib import Path
 import yaml
 
 import next_field
+try:  # Lifecycle v1 (home#2403). Optional: the copy synced into .github lacks it until the sync workflow lists it.
+    import stage_comments
+except ImportError:  # pragma: no cover
+    stage_comments = None
 from capture_check import CAPTURE_TEMPLATE, capture_gaps  # noqa: F401  (re-exported for tests and callers)
 
 NO_RESPONSE = "_no response_"
@@ -357,6 +361,9 @@ def check(
             result.warnings.append(
                 "no `ECRS:` line (warn-only, ORG-0052). Add `ECRS: eliminate | combine #N | keep: <owner>` "
                 "under What and why, after the grooming skill's step 2a.")
+    # Work Lifecycle v1 (home#2403): warn-only, and only for an issue that carries a "Lifecycle: v1" block.
+    if stage_comments is not None:
+        result.warnings.extend(stage_comments.block_warnings(body or ""))
     return result
 
 
