@@ -106,7 +106,15 @@ def capture_advice(body: str, names: set[str]) -> dict | None:
     if "needs-grooming" not in names:
         return None
     gaps = capture_check.capture_gaps(body)
-    return advise(capture_check.warning_text(gaps)) if gaps else None
+    if not gaps:
+        return None
+    text = capture_check.warning_text(gaps)
+    try:  # the person can read it later: advice to the agent alone is invisible to her (24 Nov 2026)
+        import hook_findings  # noqa: PLC0415
+        hook_findings.record("issue_hook", text)
+    except Exception:  # noqa: BLE001
+        pass
+    return advise(text)
 
 
 def verdict_for(body: str, labels: list[str], issue_type: str | None, forms, *, promoting: bool = False) -> dict | None:
