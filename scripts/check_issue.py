@@ -17,7 +17,8 @@ Three rules cannot be written in GitHub's form schema, so they live here, and on
    cites a decision record (``ADR-0038``, ``ORG-0006``, ``RFC-0005``) somewhere else.
 3. Bet: "Predictions and measures" is required when the issue is labelled ``pdsa`` (ORG-0006).
 4. Task and bet labelled ``ready``: the body links a PRD or spec (a ``docs/spec/...`` path, or a link
-   whose text or address says PRD or spec) or says ``PRD: none needed: <reason>`` (ORG-0036, home#1501).
+   whose text or address says PRD or spec), or gives a short plan (a ``Plan:`` line of five words or more; the check only catches a missing plan, not a poor one), or
+   says ``PRD: none needed: <reason>`` (ORG-0036 as amended 11 Dec 2026, small now and big planned; home#2338).
 5. Task and bet labelled ``ready``: the body has one valid ``next:`` line or "Next" section
    (``scripts/next_field.py``; handbook/reference/next-field.md; home#1518), so the dispatcher can act on it.
 
@@ -81,6 +82,7 @@ PRD_LINK = re.compile(  # a spec path (docs/spec/x.md, docs/programme/spec/featu
     re.IGNORECASE | re.MULTILINE,
 )
 ECRS_LINE = re.compile(r"^\s*ECRS:\s*(eliminate|combine\s+\S*#\d+|keep:\s*\S+)", re.IGNORECASE | re.MULTILINE)  # ORG-0052; warn-only
+PLAN_LINE = re.compile(r"^\s*Plan:[ \t]*(\S+(?:[ \t]+\S+){4,})", re.IGNORECASE | re.MULTILINE)  # a short plan (Rosie, 11 Dec 2026)
 PRD_NONE = re.compile(r"PRD:[ \t]*none needed:[ \t]*(\S+(?:[ \t]+\S+){2,})", re.IGNORECASE)
 DECISION_REF = re.compile(r"\b(ADR|ORG|RFC)-?\s?\d{3,4}\b", re.IGNORECASE)
 MARKER = re.compile(r"<!--\s*form:\s*([\w-]+)\s*-->", re.IGNORECASE)
@@ -347,10 +349,11 @@ def check(
             )
     if name in ("task", "bet") and "ready" in lowered_labels:
         clean = COMMENT.sub("", body or "")
-        if not (PRD_LINK.search(clean) or PRD_NONE.search(clean)):
+        if not (PRD_LINK.search(clean) or PRD_NONE.search(clean) or PLAN_LINE.search(clean)):
             result.problems.append(Problem(
-                "PRD or spec", "missing before `ready` (ORG-0036).",
-                "Link the PRD or spec (for example docs/spec/<name>.md), or write `PRD: none needed: <reason>`."))
+                "PRD or spec", "missing before `ready` (ORG-0036, amended 11 Dec 2026).",
+                "Write a `Plan:` line (what, how, done when; for an app, after the one short brief in the product-phases skill), link the PRD or spec "
+                "(for example docs/spec/<name>.md), or write `PRD: none needed: <reason>`."))
         nxt = next_field.parse(body or "")
         if not nxt.ok:
             result.problems.append(Problem(
