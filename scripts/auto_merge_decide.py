@@ -14,6 +14,12 @@ COMPUTED from the file list, never judged:
 - app-views (epoch only, Rosie 25 Oct 2026): as documents, plus files under src/epoch/apps/ that are not hidden,
   not secret-, token-, permission- or migration-named and not .sql/.pem/.key/.db; everything else on the
   deny list still refuses. Rollback: app versions are kept side by side (/v1, /v2); revert the squash commit.
+- agent-pr (opt-in: `agent_prs: true` in `.github/auto-merge.yml`; ORG-0028 point 3): the PR carries an `agent:<name>` label and every path is
+  on an ALLOWLIST: documents under docs/, handbook/, research/, playbook/, changes/; yaml or json registers under handbook/ or changes/;
+  an agent's markdown notes (agents/<name>/*.md except agent.md). Everything else is refused, executable or not (scripts, tests, src,
+  conftest.py, tools/, shell scripts, Makefile, pyproject.toml, hooks, CODEOWNERS anywhere), as are decisions/ and ORG-0028's other
+  concept-approval paths. Code waits for the independent different-model review (ORG-0061), which this rule cannot see.
+- Held on every route by a label: `no-auto-merge`, `needs-rosie`, `blocked`.
 - dependabot-patch: the author is dependabot[bot], every updated dependency is a semver patch, and
   the files are only manifests and lockfiles.
 
@@ -42,6 +48,14 @@ import urllib.request
 from dataclasses import dataclass
 
 OPT_OUT_LABEL = "no-auto-merge"
+# Labels that hold a pull request, on every route. `needs-rosie` and `blocked` mean a person or another item must act
+# first (ORG-0028 point 5; ORG-0061 section 6), so nothing arms auto-merge while they are on.
+HOLD_LABELS = (OPT_OUT_LABEL, "needs-rosie", "blocked")
+AGENT_LABEL_PREFIX = "agent:"
+# Paths that need a concept approval before work starts (ORG-0028 point 4), as in the parked proposal: workflows and
+# repo files under .github/, decision records, database files, agent definitions, CODEOWNERS, permission files, env files.
+PROTECTED = re.compile(r"^(\.github/|decisions/|supabase/|.*\.sql$|.*/?migrations/|agents/[^/]+/agent\.md$|codeowners$|"
+                       r"\.claude/settings[^/]*\.json$|(.*/)?\.env[^/]*$)")
 CONFIG_PATH = ".github/auto-merge.yml"
 MARKER = "<!-- auto-merge-decision -->"
 BOT = "github-actions[bot]"
@@ -86,6 +100,7 @@ class ConfigError(Exception):
 class Config:
     prefixes: tuple = ()   # extra document folders, lower-case, each ending in "/"
     files: tuple = ()      # extra exact document paths, lower-case
+    agent_prs: bool = False  # opt in to the agent-pr route (ORG-0028 point 3)
 
 
 def _bad_parts(parts) -> bool:
@@ -104,10 +119,18 @@ def parse_config(text: str) -> Config:
     list and the document file types first.
     """
     lists = {"doc_prefixes": [], "doc_files": []}
+    agent_prs = False
     key = None
     for n, raw in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
+            continue
+        if not raw[0].isspace() and line.strip().startswith("agent_prs:"):
+            value = line.strip().split(":", 1)[1].strip().lower()
+            if value not in ("true", "false"):
+                raise ConfigError(f"line {n}: `agent_prs` must be true or false, got `{value}`")
+            agent_prs = value == "true"
+            key = None
             continue
         if not raw[0].isspace():
             name = line.strip()
@@ -126,7 +149,7 @@ def parse_config(text: str) -> Config:
         elif odd or _bad_parts(value.split("/")):
             raise ConfigError(f"line {n}: `{value}` is not a file path")
         lists[key].append(value)
-    return Config(tuple(lists["doc_prefixes"]), tuple(lists["doc_files"]))
+    return Config(tuple(lists["doc_prefixes"]), tuple(lists["doc_files"]), agent_prs)
 
 
 def _doc_path_problem(path: str, config: Config | None = None) -> str | None:
@@ -143,6 +166,37 @@ def _doc_path_problem(path: str, config: Config | None = None) -> str | None:
     if p.startswith(DOC_PREFIXES + extra_prefixes) or p in DOC_FILES or p in extra_files or AGENT_DOC.match(p):
         return None
     return f"{path}: not under a document path (the defaults plus this repo's {CONFIG_PATH}, if it has one)"
+
+
+AGENT_PREFIXES = ("docs/", "handbook/", "research/", "playbook/", "changes/")
+AGENT_DATA_PREFIXES = ("handbook/", "changes/")          # yaml and json registers live here; nowhere else
+AGENT_DATA_EXTENSIONS = (".yaml", ".yml", ".json")
+AGENT_FOLDER_DOC = re.compile(r"^agents/(?:[a-z0-9_-]+/)?[a-z0-9_.-]+\.md$")   # agents/<name>/memory.md, agents/README.md; agent.md is protected
+GATE_NAMES = ("merge-review", "catalogue")                # the review gate's own config (home PR 3250) is never an agent's to arm
+
+
+def _agent_path_problem(path: str) -> str | None:
+    """None if an agent's PR may touch `path` with no review, else why not.
+
+    An ALLOWLIST (Feynman's review of home PR 3259, 15 Dec 2026): a path is armed only if it is a document, or a yaml or json register
+    under handbook/ or changes/, or an agent's markdown notes. Anything else, executable or not (conftest.py, tools/, *.sh, Makefile,
+    pyproject.toml, hooks, CODEOWNERS in any folder), is refused, as is anything on ORG-0028's concept-approval list or the deny list."""
+    if not path or path.startswith("/") or ".." in path.split("/") or "//" in path:
+        return f"{path}: odd path"
+    p = posixpath.normpath(path).lower()
+    if p in DENY_FILES or p.startswith(DENY_PREFIXES):
+        return f"{path}: on the deny list (code, workflow, settings, migration, decision or rule file)"
+    if PROTECTED.match(p):
+        return f"{path}: needs a concept approval first (ORG-0028 point 4)"
+    if any(w in posixpath.basename(p) for w in GATE_NAMES):
+        return f"{path}: the review gate's own configuration"
+    if AGENT_FOLDER_DOC.match(p):
+        return None
+    if p.startswith(AGENT_PREFIXES):
+        if p.endswith(DOC_EXTENSIONS) or (p.startswith(AGENT_DATA_PREFIXES) and p.endswith(AGENT_DATA_EXTENSIONS)):
+            return None
+        return f"{path}: not a document or register file type"
+    return f"{path}: not on the allowlist of paths an agent's pull request may arm"
 
 
 def _app_path_problem(path: str, prefixes: tuple[str, ...]) -> str | None:
@@ -186,8 +240,10 @@ def decide(pr: dict, files: list[dict], updates, rules, config=None) -> Decision
         return no(f"{CONFIG_PATH} could not be used ({config}); fix it or the pull request waits for a person")
     if pr.get("draft"):
         return no("draft pull request")
-    if any(label.get("name") == OPT_OUT_LABEL for label in pr.get("labels") or []):
-        return no(f"labelled {OPT_OUT_LABEL}")
+    names = {label.get("name") for label in pr.get("labels") or []}
+    for held in HOLD_LABELS:
+        if held in names:
+            return no(f"labelled {held}")
     head = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
     base = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
     if not head or head != base:
@@ -216,8 +272,19 @@ def decide(pr: dict, files: list[dict], updates, rules, config=None) -> Decision
                 return no(problem)
         return Decision(True, "dependabot-patch", f"patch update(s) to {len(updates)} package(s), manifests only")
 
+    agent_pr = bool(isinstance(config, Config) and config.agent_prs
+                    and any(str(n).startswith(AGENT_LABEL_PREFIX) for n in names))
     app_prefixes = APP_PREFIXES.get((base or "").lower(), ())
     uses_app = False
+    if agent_pr:
+        # Documents keep their own kind; an agent's PR is otherwise armed when no path is protected, code or a rule file.
+        if all(_doc_path_problem(p, config) is None for p in paths):
+            return Decision(True, "documents", f"{len(files)} file(s), all document paths")
+        for path in paths:
+            problem = _agent_path_problem(path)
+            if problem:
+                return no(problem)
+        return Decision(True, "agent-pr", f"{len(files)} file(s) from an agent, none on a protected, code or rule path (ORG-0028)")
     for path in paths:
         problem = _doc_path_problem(path, config)
         if problem and app_prefixes and path.lower().startswith(app_prefixes):
@@ -252,9 +319,15 @@ def find_comment(comments) -> int | None:
 
 
 def should_disable(pr: dict, decision: Decision) -> bool:
-    """Switch auto-merge off only if this workflow switched it on and the PR no longer qualifies."""
-    if decision.merge:
+    """Switch auto-merge off when the PR must not merge on its own.
+
+    A hold label (`needs-rosie`, `blocked`, `no-auto-merge`) disarms whoever armed it, `agent_gh.py pr-create` included: disarming is the
+    safe direction (Feynman, 15 Dec 2026). A PR that merely stops qualifying (a protected path added) is disarmed only if this workflow
+    armed it, so a person's or another tool's deliberate arming is not undone by a path rule."""
+    if decision.merge or not pr.get("auto_merge"):
         return False
+    if any(label.get("name") in HOLD_LABELS for label in pr.get("labels") or []):
+        return True
     enabled_by = ((pr.get("auto_merge") or {}).get("enabled_by") or {}).get("login")
     return enabled_by == BOT
 
