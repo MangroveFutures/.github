@@ -21,6 +21,8 @@ Three rules cannot be written in GitHub's form schema, so they live here, and on
    says ``PRD: none needed: <reason>`` (ORG-0036 as amended 11 Dec 2026, small now and big planned; home#2338).
 5. Task and bet labelled ``ready``: the body has one valid ``next:`` line or "Next" section
    (``scripts/next_field.py``; handbook/reference/next-field.md; home#1518), so the dispatcher can act on it.
+6. Task and bet labelled ``ready``: a ``runs-on:`` field (``scripts/runs_on.py``; handbook/reference/runs-on.md). Warn-only
+   here; ``scripts/tracker/pickup.py`` refuses an item without it.
 
 Which form applies, in order: a ``<!-- form: NAME -->`` marker in the body; a label a form adds
 (``bug``, ``decision``, ``bet``); the GitHub issue type ``Epic`` means "not checked" (ORG-0006 has no
@@ -51,6 +53,10 @@ try:  # Lifecycle v1 (home#2403). Optional: the copy synced into .github lacks i
     import stage_comments
 except ImportError:  # pragma: no cover
     stage_comments = None
+try:  # runs-on (home#3118, home#3158). Optional: the copy synced into .github lacks it until the sync workflow lists it.
+    import runs_on
+except ImportError:  # pragma: no cover
+    runs_on = None
 from capture_check import CAPTURE_TEMPLATE, capture_gaps  # noqa: F401  (re-exported for tests and callers)
 
 NO_RESPONSE = "_no response_"
@@ -364,6 +370,12 @@ def check(
             result.warnings.append(
                 "no `ECRS:` line (warn-only, ORG-0052). Add `ECRS: eliminate | combine #N | keep: <owner>` "
                 "under What and why, after the grooming skill's step 2a.")
+        if runs_on is not None:
+            ro = runs_on.parse(body or "")
+            if not ro.ok:  # warn-only here; pick-up refuses it (scripts/tracker/pickup.py)
+                result.warnings.append(
+                    f"no valid `runs-on:` field ({ro.error}). Add `runs-on: cloud|local|ci|ssh|rosie because <reason>` and what it "
+                    "must reach (handbook/reference/runs-on.md); pick-up refuses an item without it.")
     # Work Lifecycle v1 (home#2403): warn-only, and only for an issue that carries a "Lifecycle: v1" block.
     if stage_comments is not None:
         result.warnings.extend(stage_comments.block_warnings(body or ""))
