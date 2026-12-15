@@ -83,6 +83,20 @@ body:
         `ready`; the dispatcher starts the owner (agent:<name> label) when it comes
         (handbook/reference/next-field.md).
       placeholder: now
+  - type: textarea
+    id: runs_on
+    attributes:
+      label: Runs on
+      description: >-
+        Where the work runs, one of: cloud (the default) | local | ci | ssh | rosie, with a one-line reason, then what
+        it must reach: "- repos:", "- connectors:", "- database:", "- secrets:" (names only, never a value). Required
+        before pick-up (handbook/reference/runs-on.md).
+      placeholder: |
+        runs-on: cloud because it needs only GitHub and the web
+        - repos: MangroveFutures/home
+        - connectors: none
+        - database: none
+        - secrets: none
   - type: dropdown
     id: project
     attributes:
