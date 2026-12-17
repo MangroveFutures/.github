@@ -62,10 +62,14 @@ body:
   - type: textarea
     id: adr
     attributes:
-      label: Decision records this relies on
+      label: Decisions and rules this relies on or works around
       description: >-
-        Required by the checker when "Where to look" touches migrations/, models.py or dependencies
-        (RFC-0005 §4).
+        Name each decision record or rule (ORG, ADR, RFC, a line in a CLAUDE.md or agent definition) this
+        relies on or goes around, or write "none: <reason>". If you are going around one, say which, and
+        whether it should be challenged: why was it put there, and does it still earn its place (assumption
+        log; Chesterton's fence, asked both ways). The checker requires this before `ready` and fails it when
+        a named record is superseded or past its review_by (home#3320); it is also required when "Where to
+        look" touches migrations/, models.py or dependencies (RFC-0005 §4).
   - type: textarea
     id: prd
     attributes:
