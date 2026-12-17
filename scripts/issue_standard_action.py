@@ -179,7 +179,7 @@ def handle(gh: GitHub, issue: dict, forms: dict, ready_gate: str) -> str:
     number = issue["number"]
     labels = [label["name"] for label in issue.get("labels", [])]
     issue_type = (issue.get("type") or {}).get("name")
-    result = check_issue.check(issue.get("body") or "", labels, issue_type, forms)
+    result = check_issue.check(issue.get("body") or "", labels, issue_type, forms, created_at=issue.get("created_at"))
     existing = gh.bot_comment(number)
     todo = plan(result, labels, existing and existing.get("body"), ready_gate)
     if todo.add_labels:

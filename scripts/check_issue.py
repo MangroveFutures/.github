@@ -19,6 +19,10 @@ Three rules cannot be written in GitHub's form schema, so they live here, and on
 4. Task and bet labelled ``ready``: the body links a PRD or spec (a ``docs/spec/...`` path, or a link
    whose text or address says PRD or spec), or gives a short plan (a ``Plan:`` line of five words or more; the check only catches a missing plan, not a poor one), or
    says ``PRD: none needed: <reason>`` (ORG-0036 as amended 11 Dec 2026, small now and big planned; home#2338).
+6. Task labelled ``ready``: "Decisions and rules this relies on or works around" is filled in or says
+   ``none: <reason>``; each ORG decision record it names is read (``decisions/``) and ``ready`` fails when
+   the record's ``status`` is superseded; a past ``review_by`` only warns, naming the days overdue (home#3320; Definition of Ready plus the
+   ADR lifecycle). An item created before 17 Dec 2026 only warns (no retrofit).
 5. Task and bet labelled ``ready``: the body has one valid ``next:`` line or "Next" section
    (``scripts/next_field.py``; handbook/reference/next-field.md; home#1518), so the dispatcher can act on it.
 6. Task and bet labelled ``ready``: a ``runs-on:`` field (``scripts/runs_on.py``; handbook/reference/runs-on.md). Warn-only
@@ -43,6 +47,7 @@ import argparse
 import json
 import re
 import sys
+from datetime import date, datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -91,6 +96,11 @@ ECRS_LINE = re.compile(r"^\s*ECRS:\s*(eliminate|combine\s+\S*#\d+|keep:\s*\S+)",
 PLAN_LINE = re.compile(r"^\s*Plan:[ \t]*(\S+(?:[ \t]+\S+){4,})", re.IGNORECASE | re.MULTILINE)  # a short plan (Rosie, 11 Dec 2026)
 PRD_NONE = re.compile(r"PRD:[ \t]*none needed:[ \t]*(\S+(?:[ \t]+\S+){2,})", re.IGNORECASE)
 DECISION_REF = re.compile(r"\b(ADR|ORG|RFC)-?\s?\d{3,4}\b", re.IGNORECASE)
+# Rule 6 (home#3320). The field id is `adr`; its heading was "Decision records this relies on" until 17 Dec 2026.
+RELIES_ON_OLD_LABEL = "decision records this relies on"
+RELIES_ON_NONE = re.compile(r"^\s*none\s*:\s*\S+", re.IGNORECASE)
+RETROFIT_BEFORE = date(2026, 12, 17)  # items created earlier only warn: no retrofit
+FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 MARKER = re.compile(r"<!--\s*form:\s*([\w-]+)\s*-->", re.IGNORECASE)
 HEADING = re.compile(r"^ {0,3}(#{1,3})\s+(.*?)\s*#*\s*$")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
@@ -294,6 +304,54 @@ def choose_form(
     return DEFAULT_FORM, "default"
 
 
+def default_decisions_dir() -> Path | None:
+    d = Path(__file__).resolve().parent.parent / "decisions"
+    return d if d.is_dir() else None
+
+
+def _as_date(value) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    m = re.match(r"\s*(\d{4}-\d{2}-\d{2})", str(value or ""))
+    return date.fromisoformat(m.group(1)) if m else None
+
+
+def record_problems(text: str, decisions_dir: Path | None, today: date) -> tuple[list[str], list[str], list[str]]:
+    """Read each decision record the text names. Returns (reasons to fail, ids not readable here, overdue notes).
+
+    Superseded fails. A past review_by only warns for now (ORG-0062: a new control starts at tightened, not as a
+    hard block; 28 of 51 records were already overdue on 17 Dec 2026). It becomes blocking once those are reviewed.
+    """
+    bad: list[str] = []
+    overdue: list[str] = []
+    unread: list[str] = []
+    seen: set[str] = set()
+    for m in DECISION_REF.finditer(text):
+        kind, number = m.group(1).upper(), re.search(r"\d+", m.group(0)).group(0).zfill(4)
+        rid = f"{kind}-{number}"
+        if rid in seen:
+            continue
+        seen.add(rid)
+        found = sorted(decisions_dir.glob(f"{rid}-*.md")) if (kind == "ORG" and decisions_dir) else []
+        if not found:
+            unread.append(rid)
+            continue
+        fm = FRONT_MATTER.match(found[0].read_text(encoding="utf-8"))
+        data = (yaml.safe_load(fm.group(1)) if fm else None) or {}
+        status = str(data.get("status") or "").strip()
+        review_by = _as_date(data.get("review_by"))
+        if status.casefold().startswith("superseded"):
+            bad.append(f"{rid} is superseded ({found[0].name}); rely on its replacement, or say why not")
+        elif review_by and review_by < today:
+            overdue.append(
+                f"{rid} is past its review_by {review_by.isoformat()}, {(today - review_by).days} day(s) overdue "
+                f"({found[0].name}); review or amend it (warn-only for now, home#3320)"
+            )
+    return bad, unread, overdue
+
+
 def _way_out(f: Field) -> str:
     hint = f" ({f.description})" if f.description else ""
     return f"Add a `### {f.label}` section with an answer{hint}."
@@ -305,6 +363,9 @@ def check(
     issue_type: str | None = None,
     forms: dict[str, Form] | None = None,
     form_name: str | None = None,
+    decisions_dir: Path | None = None,
+    today: date | None = None,
+    created_at: str | None = None,
 ) -> Result:
     labels = labels or []
     forms = forms if forms is not None else load_forms(default_forms_dir())
@@ -353,6 +414,8 @@ def check(
                     "each with a one-line summary beside it.",
                 )
             )
+    if name == "task" and "ready" in lowered_labels and form.field("adr"):
+        _relies_on_rule(result, form, sections, decisions_dir, today, created_at)
     if name in ("task", "bet") and "ready" in lowered_labels:
         clean = COMMENT.sub("", body or "")
         if not (PRD_LINK.search(clean) or PRD_NONE.search(clean) or PLAN_LINE.search(clean)):
@@ -380,6 +443,45 @@ def check(
     if stage_comments is not None:
         result.warnings.extend(stage_comments.block_warnings(body or ""))
     return result
+
+
+def _relies_on_rule(
+    result: Result,
+    form: Form,
+    sections: dict[str, str],
+    decisions_dir: Path | None,
+    today: date | None,
+    created_at: str | None,
+) -> None:
+    f = form.field("adr")
+    content = sections.get(_norm(f.label))
+    if content is None:
+        content = sections.get(RELIES_ON_OLD_LABEL)
+    clean = COMMENT.sub("", content).strip() if content is not None else ""
+    found: list[Problem] = []
+    if not clean or clean.casefold() == NO_RESPONSE:
+        found.append(Problem(
+            f.label, "missing or empty before `ready` (home#3320).",
+            "Name the decision or rule this relies on or goes around (and whether it should be challenged), "
+            "or write `none: <reason>`."))
+    elif re.match(r"^\s*none\b", clean, re.IGNORECASE) and not RELIES_ON_NONE.match(clean):
+        found.append(Problem(f.label, "says `none` without a reason.", "Write `none: <reason>`."))
+    else:
+        decisions_dir = decisions_dir if decisions_dir is not None else default_decisions_dir()
+        bad, unread, overdue = record_problems(clean, decisions_dir, today or date.today())
+        result.warnings.extend(overdue)
+        found.extend(
+            Problem(f.label, reason + " (home#3320).", "Update the field, or amend the record first.") for reason in bad
+        )
+        if unread:
+            result.warnings.append(
+                f"could not read decision record(s) {', '.join(unread)} here (not in this repo's decisions/); "
+                "check their status and review_by by hand.")
+    created = _as_date(created_at)
+    if found and created and created < RETROFIT_BEFORE:
+        result.warnings.extend(f"{p.heading}: {p.reason} (created before 17 Dec 2026, so a warning)" for p in found)
+        return
+    result.problems.extend(found)
 
 
 def main(argv: list[str] | None = None) -> int:
