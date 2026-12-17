@@ -117,12 +117,13 @@ def capture_advice(body: str, names: set[str]) -> dict | None:
     return advise(text)
 
 
-def verdict_for(body: str, labels: list[str], issue_type: str | None, forms, *, promoting: bool = False) -> dict | None:
+def verdict_for(body: str, labels: list[str], issue_type: str | None, forms, *, promoting: bool = False,
+                created_at: str | None = None) -> dict | None:
     names = {label.casefold() for label in labels}
     if not promoting and names & CAPTURE_LABELS and READY not in names:
         return capture_advice(body, names)  # capture: always allowed; at most advice
     require_checker(forms)
-    result = check_issue.check(body, labels, issue_type, forms)
+    result = check_issue.check(body, labels, issue_type, forms, created_at=created_at)  # same no-retrofit as the Action (home#3320)
     if result.ok:
         return None
     what = "label this issue `ready`" if promoting else "create this issue"
@@ -182,7 +183,7 @@ def promote_check(repo: str | None, number: str, cwd: str | None, forms, body: s
     labels = [l["name"] for l in issue.get("labels", [])] + list(extra_labels or []) + [READY]
     issue_type = (issue.get("type") or {}).get("name")
     return verdict_for(body if body is not None else issue.get("body") or "", labels, issue_type, forms,
-                       promoting=True)
+                       promoting=True, created_at=issue.get("created_at"))
 
 
 # --- MCP ---------------------------------------------------------------------------------------
