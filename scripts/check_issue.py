@@ -95,10 +95,16 @@ PRD_LINK = re.compile(  # a spec path (docs/spec/x.md, docs/programme/spec/featu
 ECRS_LINE = re.compile(r"^\s*ECRS:\s*(eliminate|combine\s+\S*#\d+|keep:\s*\S+)", re.IGNORECASE | re.MULTILINE)  # ORG-0052; warn-only
 PLAN_LINE = re.compile(r"^\s*Plan:[ \t]*(\S+(?:[ \t]+\S+){4,})", re.IGNORECASE | re.MULTILINE)  # a short plan (Rosie, 11 Dec 2026)
 PRD_NONE = re.compile(r"PRD:[ \t]*none needed:[ \t]*(\S+(?:[ \t]+\S+){2,})", re.IGNORECASE)
-DECISION_REF = re.compile(r"\b(ADR|ORG|RFC)-?\s?\d{3,4}\b", re.IGNORECASE)
+DASHES = "\u2010\u2011\u2012\u2013\u2014\u2212"  # hyphen look-alikes, including the non-breaking hyphen (Feynman item 16)
+DECISION_REF = re.compile(rf"\b(ADR|ORG|RFC)[-{DASHES}]?\s?\d{{1,4}}\b", re.IGNORECASE)
 # Rule 6 (home#3320). The field id is `adr`; its heading was "Decision records this relies on" until 17 Dec 2026.
 RELIES_ON_OLD_LABEL = "decision records this relies on"
-RELIES_ON_NONE = re.compile(r"^\s*none\s*:\s*\S+", re.IGNORECASE)
+RELIES_ON_NONE = re.compile(r"^\s*none\s*:\s*\S+(?:\s+\S+){2,}", re.IGNORECASE)  # a reason of three words or more (item 18)
+# The explicit escape for a deliberate reference to a record that is superseded, withdrawn or similar (item 17).
+RELIES_ON_ESCAPE = re.compile(
+    rf"relies-on-superseded:\s*((?:ADR|ORG|RFC)[-{DASHES}]?\s?\d{{1,4}})\s+because\s+(\S+(?:\s+\S+){{2,}})", re.IGNORECASE
+)
+DEAD_STATUSES = ("superseded", "withdrawn", "rejected", "deprecated")
 RETROFIT_BEFORE = date(2026, 12, 17)  # items created earlier only warn: no retrofit
 FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 MARKER = re.compile(r"<!--\s*form:\s*([\w-]+)\s*-->", re.IGNORECASE)
@@ -318,19 +324,29 @@ def _as_date(value) -> date | None:
     return date.fromisoformat(m.group(1)) if m else None
 
 
-def record_problems(text: str, decisions_dir: Path | None, today: date) -> tuple[list[str], list[str], list[str]]:
-    """Read each decision record the text names. Returns (reasons to fail, ids not readable here, overdue notes).
+def _rid(text: str) -> str:
+    kind = re.match(r"[A-Za-z]+", text).group(0).upper()
+    number = re.search(r"\d+", text).group(0)
+    return f"{kind}-{number.zfill(4)}"
 
-    Superseded fails. A past review_by only warns for now (ORG-0062: a new control starts at tightened, not as a
-    hard block; 28 of 51 records were already overdue on 17 Dec 2026). It becomes blocking once those are reviewed.
+
+def record_problems(text: str, decisions_dir: Path | None, today: date) -> tuple[list[str], list[str], list[str]]:
+    """Read each decision record the text names. Returns (reasons to fail, ids not readable here, warnings).
+
+    Fails when a record is superseded, withdrawn, rejected or deprecated, or has `superseded_by` set, unless the field
+    carries `relies-on-superseded: ORG-nnnn because <reason>` (then it is a warning that names the reason). Warns when
+    the status says only part is superseded, when the front matter is missing or will not parse (never a crash), when
+    one number belongs to several files, and when review_by is past (ORG-0062: a new control starts at tightened, not
+    as a hard block; 28 of 51 records were overdue on 17 Dec 2026).
     """
     bad: list[str] = []
-    overdue: list[str] = []
+    notes: list[str] = []
     unread: list[str] = []
     seen: set[str] = set()
+    escapes = {_rid(m.group(1)): m.group(2) for m in RELIES_ON_ESCAPE.finditer(text)}
     for m in DECISION_REF.finditer(text):
-        kind, number = m.group(1).upper(), re.search(r"\d+", m.group(0)).group(0).zfill(4)
-        rid = f"{kind}-{number}"
+        rid = _rid(m.group(0))
+        kind = rid.split("-")[0]
         if rid in seen:
             continue
         seen.add(rid)
@@ -338,18 +354,45 @@ def record_problems(text: str, decisions_dir: Path | None, today: date) -> tuple
         if not found:
             unread.append(rid)
             continue
-        fm = FRONT_MATTER.match(found[0].read_text(encoding="utf-8"))
-        data = (yaml.safe_load(fm.group(1)) if fm else None) or {}
-        status = str(data.get("status") or "").strip()
-        review_by = _as_date(data.get("review_by"))
-        if status.casefold().startswith("superseded"):
-            bad.append(f"{rid} is superseded ({found[0].name}); rely on its replacement, or say why not")
-        elif review_by and review_by < today:
-            overdue.append(
-                f"{rid} is past its review_by {review_by.isoformat()}, {(today - review_by).days} day(s) overdue "
-                f"({found[0].name}); review or amend it (warn-only for now, home#3320)"
-            )
-    return bad, unread, overdue
+        if len(found) > 1:
+            notes.append(f"{rid} belongs to {len(found)} files ({', '.join(f.name for f in found)}); every one is checked, renumber one")
+        for path in found:
+            try:
+                raw = path.read_bytes().decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                notes.append(f"could not read {path.name}; check {rid} by hand")
+                continue
+            fm = FRONT_MATTER.match(raw)
+            if not fm:
+                notes.append(f"{rid} ({path.name}) has no readable front matter, so its status is unknown; check it by hand")
+                continue
+            try:
+                data = yaml.safe_load(fm.group(1))
+            except yaml.YAMLError:
+                notes.append(f"could not parse the front matter of {rid} ({path.name}); check its status by hand")
+                continue
+            if not isinstance(data, dict):
+                notes.append(f"could not parse the front matter of {rid} ({path.name}); check its status by hand")
+                continue
+            status = str(data.get("status") or "").strip()
+            review_by = _as_date(data.get("review_by"))
+            replaced_by = str(data.get("superseded_by") or "").strip()
+            dead = next((d for d in DEAD_STATUSES if status.casefold().startswith(d)), None) or ("superseded" if replaced_by else None)
+            if dead:
+                by = f" by {replaced_by}" if replaced_by else ""
+                why = f"{rid} is {dead}{by} ({path.name}); rely on its replacement, or write `relies-on-superseded: {rid} because <reason>`"
+                if rid in escapes:
+                    notes.append(f"{rid} is {dead} and the field says why it is still relied on: {escapes[rid]}")
+                else:
+                    bad.append(why)
+            elif "superseded" in status.casefold():
+                notes.append(f"{rid} is only partly superseded ({status}); check the section you rely on ({path.name})")
+            elif review_by and review_by < today:
+                notes.append(
+                    f"{rid} is past its review_by {review_by.isoformat()}, {(today - review_by).days} day(s) overdue "
+                    f"({path.name}); review or amend it (warn-only for now, home#3320)"
+                )
+    return bad, unread, notes
 
 
 def _way_out(f: Field) -> str:
@@ -465,8 +508,12 @@ def _relies_on_rule(
             "Name the decision or rule this relies on or goes around (and whether it should be challenged), "
             "or write `none: <reason>`."))
     elif re.match(r"^\s*none\b", clean, re.IGNORECASE) and not RELIES_ON_NONE.match(clean):
-        found.append(Problem(f.label, "says `none` without a reason.", "Write `none: <reason>`."))
+        found.append(Problem(f.label, "says `none` without a real reason (three words or more).", "Write `none: <why nothing applies>`."))
     else:
+        if not DECISION_REF.search(clean) and not RELIES_ON_NONE.match(clean):
+            result.warnings.append(
+                "the decisions and rules field names no record id (ORG-nnnn, ADR-nnnn or RFC-nnnn), so its status and review date "
+                "could not be checked; name the record, or write `none: <reason>`.")
         decisions_dir = decisions_dir if decisions_dir is not None else default_decisions_dir()
         bad, unread, overdue = record_problems(clean, decisions_dir, today or date.today())
         result.warnings.extend(overdue)
@@ -486,6 +533,7 @@ def _relies_on_rule(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--created-at", help="When the issue was created (YYYY-MM-DD): earlier than 17 Dec 2026 only warns on rule 6.")
     parser.add_argument("--body-file", required=True, help="File with the issue body, or - for stdin.")
     parser.add_argument("--label", action="append", default=[], help="An issue label (repeatable).")
     parser.add_argument("--issue-type", help="The GitHub issue type, e.g. Task, Bug, Epic.")
@@ -496,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         body = sys.stdin.read() if args.body_file == "-" else Path(args.body_file).read_text(encoding="utf-8")
         forms = load_forms(args.forms_dir or default_forms_dir())
-        result = check(body, args.label, args.issue_type, forms, args.form)
+        result = check(body, args.label, args.issue_type, forms, args.form, created_at=args.created_at)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(f"check_issue: {exc}", file=sys.stderr)
         return 2
