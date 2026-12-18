@@ -98,12 +98,15 @@ jobs:
         env:
           AGENT: ${{ steps.item.outputs.agent }}
           NUMBER: ${{ steps.item.outputs.number }}
+          # Which counter the Worker spends: a dry run, a smoke or probe run, or a real run (home, 18 Dec 2026). Test runs
+          # must not use up the real-run ceilings. The Worker refuses dry or smoke unless GitHub says the run was manual.
+          KIND: ${{ inputs.dry_run == true && 'dry' || (inputs.smoke == true || inputs.probe == true) && 'smoke' || 'real' }}
         run: |
           jwt=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$OIDC_AUDIENCE:$AGENT" | jq -r .value)
           echo "::add-mask::$jwt"
-          code=$(curl -sS -o resp.json -w '%{http_code}' -X POST -H "Authorization: Bearer $jwt" "$WORKER/token/$AGENT?item=$NUMBER" || true)
+          code=$(curl -sS -o resp.json -w '%{http_code}' -X POST -H "Authorization: Bearer $jwt" "$WORKER/token/$AGENT?item=$NUMBER&kind=$KIND" || true)
           if [ "$code" != "200" ]; then
-            echo "::error::The Worker refused a token for $AGENT (HTTP $code). 404: OIDC is not switched on or the claims did not match; 409: the App or its install is not ready; 429: a run ceiling is spent for today (item or repository); 400 or 503: the Worker could not count, so it refused. Nothing started. $(jq -r '.problem // empty' resp.json 2>/dev/null | head -c 200)"
+            echo "::error::The Worker refused a token for $AGENT (HTTP $code). 404: OIDC is not switched on or the claims did not match; 409: the App or its install is not ready; 429: a run ceiling is spent for today (item or repository for real runs; its own counter for dry and smoke runs); 400 or 503: the Worker could not count, so it refused. Nothing started. $(jq -r '.problem // empty' resp.json 2>/dev/null | head -c 200)"
             exit 1
           fi
           tok=$(jq -r .token resp.json); echo "::add-mask::$tok"
@@ -153,7 +156,7 @@ jobs:
           {
             echo "### Dry run: $AGENT on $GITHUB_REPOSITORY#${{ steps.item.outputs.number }}"
             echo "- Acting as: \`${{ steps.mint.outputs.login }}\`"
-            echo "- Started today before this one: this item ${{ steps.decide.outputs.item_runs_today }}, this repository ${{ steps.decide.outputs.repo_runs_today }} (counted by the Worker; ceilings: dispatch.yaml cloud). This dry run used a slot."
+            echo "- Started today before this one: this item ${{ steps.decide.outputs.item_runs_today }}, this repository ${{ steps.decide.outputs.repo_runs_today }} (real runs only, counted by the Worker; ceilings: dispatch.yaml cloud). This dry run took no real slot."
             echo "- Would start with model \`${{ steps.decide.outputs.model }}\`, at most ${{ steps.decide.outputs.max_turns }} turns and ${{ steps.decide.outputs.timeout_minutes }} minutes."
             echo "- Repositories this token reaches: $(gh api /installation/repositories --jq '[.repositories[].name] | length') (home, epoch and lab among them: $(gh api /installation/repositories --jq '[.repositories[].name | select(. == "home" or . == "epoch" or . == "lab")] | length') of 3)"
             if gh project item-list 4 --owner MangroveFutures --limit 5 --format json > p4.json 2> p4.err; then
