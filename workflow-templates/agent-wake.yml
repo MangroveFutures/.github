@@ -1,0 +1,50 @@
+# Caller starter (home#3433): a `ready` item with one `agent:<name>` starts that agent on a GitHub runner. The logic is the
+# reusable workflow in MangroveFutures/.github (source: org-dotgithub/.github/workflows/agent-wake.yml); settings per
+# agent are in handbook/reference/dispatch.yaml (`cloud:`). The same four lines are the starter for epoch and lab
+# (org-dotgithub/workflow-templates/agent-wake.yml).
+#
+# Off until the variable AGENT_WAKE_ENABLED is "true" (organisation or repository variable): label events do nothing
+# before that. A MANUAL RUN IGNORES THE VARIABLE (by design, so the first runs can be throwaways, as hard rule 5 asks), and
+# anyone with write access can start a real, non-dry run: the variable is not a stop for those. Order of throwaway runs:
+# Actions, "Agent wake", Run workflow, issue = the item number: dry_run (default), then smoke (3 turns), then a real run.
+name: Agent wake
+run-name: Agent wake ${{ inputs.issue || github.event.issue.number }}${{ inputs.dry_run == true && ' (dry run)' || inputs.smoke == true && ' (smoke)' || inputs.probe == true && ' (probe)' || '' }}
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "Item number (it must carry ready and one agent: label)."
+        type: string
+        required: true
+      dry_run:
+        description: "Decide and prove the agent's identity only; do not start Claude. Untick for the smoke or a real run."
+        type: boolean
+        default: true
+      smoke:
+        description: "With dry_run off: start the agent for 3 turns that only ask who it is (proves --agent and the subscription token)."
+        type: boolean
+        default: false
+      probe:
+        description: "With dry_run off: 3 turns that only report whether the agent's shell can see the plan token (a count, never the value)."
+        type: boolean
+        default: false
+permissions: {}
+jobs:
+  wake:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.AGENT_WAKE_ENABLED == 'true' && (github.event.label.name == 'ready' || startsWith(github.event.label.name, 'agent:')))
+    permissions:
+      contents: read
+      issues: read
+      id-token: write
+    uses: MangroveFutures/.github/.github/workflows/agent-wake.yml@main
+    with:
+      issue: ${{ inputs.issue }}
+      dry_run: ${{ inputs.dry_run == true }}
+      smoke: ${{ inputs.smoke == true }}
+      probe: ${{ inputs.probe == true }}
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
