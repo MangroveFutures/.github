@@ -191,6 +191,9 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ env.AGENT_TOKEN }}
+          # Smoke and probe runs (3 turns, Read or Bash count only) print Claude's full output, so a failure shows its cause
+          # (first smoke run, 18 Dec 2026: is_error with no message). Real runs keep it off.
+          show_full_output: ${{ inputs.smoke || inputs.probe }}
           # Our agents' Apps add the labels as well as Rosie; the action refuses a bot actor unless it is allowed. Named, not "*"
           # (Feynman, PR 3437, finding 10): "*" also admits any other App with issues write. The App logins are the roster's
           # slugs (handbook/reference/github-apps/*.json). Whether the action wants the name with or without "[bot]" is not
