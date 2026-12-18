@@ -1,0 +1,5 @@
+{
+  "name": "Agent wake (home#3433)",
+  "description": "An open issue labelled `ready` plus one `agent:<name>` starts that agent on a GitHub-hosted runner, on the subscription token. Off until the variable AGENT_WAKE_ENABLED is true.",
+  "categories": ["Automation"]
+}

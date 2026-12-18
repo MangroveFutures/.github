@@ -1,0 +1,236 @@
+# Reusable workflow: an issue labelled `ready` plus one `agent:<name>` starts that agent on a GitHub-hosted runner
+# (home#3433; also home#3052 and home#2018). Source: MangroveFutures/home; copied to MangroveFutures/.github by
+# sync-dotgithub.yml, the documented pattern for org-wide rollout: one reusable workflow, a small caller in each repo.
+#
+# What it does, in order:
+#   1. Reads the item's labels now (not the event's copy) and takes the one `agent:<name>` as the owner.
+#   2. Proves to the mangrove-admin Worker that it is this workflow, with a GitHub OIDC token (no stored secret), and gets
+#      a one-hour token for that agent's own GitHub App, so every write shows as <agent>[bot] and not as Rosie. The token's
+#      audience names the agent (`mangrove-admin:<agent>`) and the Worker accepts one mint per run and attempt, so a step
+#      later in the job (the agent has Bash and GitHub puts ACTIONS_ID_TOKEN_REQUEST_* in every step of a job with
+#      `id-token: write`) cannot mint another agent's token: the run's one mint is spent here, in step 2. Chosen over a
+#      separate job for the mint, which would have to pass the minted token between jobs through outputs or an artifact.
+#   3. Fetches home (the agent definitions, skills, scripts/cloud_wake.py, handbook/reference/dispatch.yaml) as that agent.
+#   4. scripts/cloud_wake.py decides from dispatch.yaml: is this agent and repository allowed, which model, how many turns.
+#      The run ceilings (per item and per repository per day) are not counted here: the Worker spends them atomically at
+#      mint time in step 2 and returns the counts, so items labelled together cannot all pass (Feynman, PR 3437). The
+#      token it returns is for this repository only and carries no `workflows` or `actions` permission.
+#   5. Checks out the item's own repository, adds the agent's definition and the skills (not committed), and runs
+#      anthropics/claude-code-action with the subscription token, `--agent <name> --model <m> --max-turns <n>`.
+#   6. Writes one record row per run (agent, model, turns, minutes, tokens, cost, outcome) to the run summary, an artifact
+#      (the run counter) and a comment on the item (the queryable record for Hamilton).
+# `dry_run: true` stops after step 4 and instead proves the agent's identity: who it is, and that it can read Project 4.
+# `smoke: true` starts the agent for 3 turns with a brief that only asks who it is, so a failure of `--agent` or of the
+# subscription token costs three turns; it is separate from the dry run, which never starts Claude.
+# `probe: true` is a 3-turn run that reports only whether the agent's own shell can see the plan token and the App token
+# (a byte count above zero or not, never a value), to answer whether prompt-injected text could reach them.
+#
+# Cost: runs draw on the plan's Claude Code usage limits (home#3433, comment of 18 Dec 2026), so each run is bounded by
+# max turns, a per-run time limit and one run per item at a time. GitHub's own minutes are billed separately.
+# Callers must grant: contents read, issues read, id-token write (`actions: read` is no longer used); and pass the one secret by name
+# (`CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}`), never `secrets: inherit`.
+# Third-party actions are pinned by commit (the comment gives the tag); update them by pull request.
+name: Agent wake
+on:
+  workflow_call:
+    inputs:
+      issue:
+        description: "Item number for a manual run (empty on a label event)."
+        type: string
+        default: ""
+      dry_run:
+        description: "Decide and prove the agent's identity, but do not start Claude."
+        type: boolean
+        default: false
+      smoke:
+        description: "Start the agent for 3 turns with a brief that only asks who it is (proves --agent and the subscription token)."
+        type: boolean
+        default: false
+      probe:
+        description: "Start the agent for 3 turns to report only whether its shell can see the plan token (a count, never the value)."
+        type: boolean
+        default: false
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+permissions:
+  contents: read
+  issues: read
+  id-token: write
+env:
+  WORKER: https://mangrove-admin.rosie-2af.workers.dev
+  OIDC_AUDIENCE: mangrove-admin
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60   # a ceiling; the real limit per run is cloud.timeout_minutes in dispatch.yaml, set on the Claude step
+    # One run per item at a time. A per-repository group would drop all but one waiting run (GitHub keeps one pending), so it is per item.
+    concurrency:
+      group: agent-wake-${{ github.repository }}-${{ github.event.issue.number || inputs.issue }}
+      cancel-in-progress: false
+    steps:
+      - name: Read the item and its owner label
+        id: item
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number || inputs.issue }}
+          ADDED: ${{ github.event.label.name }}
+        run: |
+          [[ "$NUMBER" =~ ^[0-9]+$ ]] || { echo "::error::No item number."; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER" > item.json
+          labels=$(jq -c '[.labels[].name]' item.json)
+          agent=$(jq -r '[.labels[].name | select(startswith("agent:"))] | if length==1 then .[0] | sub("^agent:";"") else "" end' item.json)
+          if [[ ! "$agent" =~ ^[a-z][a-z-]{0,30}$ ]]; then echo "No single plain agent: label on item $NUMBER; nothing to start."; echo "agent=" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # Decide first, mint second (Feynman, PR 3437, finding 8): a mint spends a ceiling slot, so an item that cannot start
+          # (a pull request, closed, not ready, blocked) never reaches the Worker. The full decision still runs after the mint.
+          if [ "$(jq -r 'has("pull_request")' item.json)" = "true" ] || [ "$(jq -r .state item.json)" != "open" ] \
+             || ! jq -e 'any(.labels[]; .name=="ready") and (any(.labels[]; .name=="blocked") | not)' item.json > /dev/null; then
+            echo "Item $NUMBER is a pull request, closed, not ready or blocked; nothing to start."; echo "agent=" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          {
+            echo "agent=$agent"; echo "number=$NUMBER"; echo "labels=$labels"
+            echo "state=$(jq -r .state item.json)"; echo "is_pr=$(jq -r 'has("pull_request")' item.json)"
+            echo "action=$([ -n "$ADDED" ] && echo labeled || echo manual)"; echo "added=$ADDED"
+          } >> "$GITHUB_OUTPUT"
+      - name: Get this agent's own GitHub App token from the Worker (OIDC, no stored secret)
+        id: mint
+        if: steps.item.outputs.agent != ''
+        env:
+          AGENT: ${{ steps.item.outputs.agent }}
+          NUMBER: ${{ steps.item.outputs.number }}
+        run: |
+          jwt=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$OIDC_AUDIENCE:$AGENT" | jq -r .value)
+          echo "::add-mask::$jwt"
+          code=$(curl -sS -o resp.json -w '%{http_code}' -X POST -H "Authorization: Bearer $jwt" "$WORKER/token/$AGENT?item=$NUMBER" || true)
+          if [ "$code" != "200" ]; then
+            echo "::error::The Worker refused a token for $AGENT (HTTP $code). 404: OIDC is not switched on or the claims did not match; 409: the App or its install is not ready; 429: a run ceiling is spent for today (item or repository); 400 or 503: the Worker could not count, so it refused. Nothing started. $(jq -r '.problem // empty' resp.json 2>/dev/null | head -c 200)"
+            exit 1
+          fi
+          tok=$(jq -r .token resp.json); echo "::add-mask::$tok"
+          echo "AGENT_TOKEN=$tok" >> "$GITHUB_ENV"
+          {
+            echo "login=$(jq -r .login resp.json)"
+            echo "email=$(jq -r .email resp.json)"
+            echo "item_runs=$(jq -r '.runs_before_this_one.item // empty' resp.json)"
+            echo "day_runs=$(jq -r '.runs_before_this_one.repo // empty' resp.json)"
+          } >> "$GITHUB_OUTPUT"
+          rm -f resp.json
+      - name: Fetch home as the agent (definitions, skills, dispatch.yaml, scripts)
+        if: steps.mint.outcome == 'success'
+        run: git clone --quiet --depth 1 "https://x-access-token:${AGENT_TOKEN}@github.com/MangroveFutures/home.git" "$RUNNER_TEMP/home"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: steps.mint.outcome == 'success'
+        with:
+          python-version: "3.13"
+      - name: Decide from dispatch.yaml
+        id: decide
+        if: steps.mint.outcome == 'success'
+        env:
+          NUMBER: ${{ steps.item.outputs.number }}
+          LABELS: ${{ steps.item.outputs.labels }}
+          STATE: ${{ steps.item.outputs.state }}
+          IS_PR: ${{ steps.item.outputs.is_pr }}
+          ACTION: ${{ steps.item.outputs.action }}
+          ADDED: ${{ steps.item.outputs.added }}
+          ITEM_RUNS: ${{ steps.mint.outputs.item_runs }}
+          DAY_RUNS: ${{ steps.mint.outputs.day_runs }}
+          SMOKE: ${{ inputs.smoke }}
+          PROBE: ${{ inputs.probe }}
+        run: |
+          pip install --quiet pyyaml
+          args=(--repo "$GITHUB_REPOSITORY" --state "$STATE" --labels "$LABELS" --label "$ADDED" --action "$ACTION" --number "$NUMBER"
+                --item-runs "$ITEM_RUNS" --day-runs "$DAY_RUNS")
+          [ "$IS_PR" = "true" ] && args+=(--pr)
+          [ "$SMOKE" = "true" ] && args+=(--smoke)
+          [ "$PROBE" = "true" ] && args+=(--probe)
+          python "$RUNNER_TEMP/home/scripts/cloud_wake.py" decide "${args[@]}"
+      - name: Prove the agent's identity and that it can read Project 4 (dry run)
+        if: steps.decide.outputs.go == 'true' && inputs.dry_run
+        env:
+          GH_TOKEN: ${{ env.AGENT_TOKEN }}
+          AGENT: ${{ steps.item.outputs.agent }}
+        run: |
+          {
+            echo "### Dry run: $AGENT on $GITHUB_REPOSITORY#${{ steps.item.outputs.number }}"
+            echo "- Acting as: \`${{ steps.mint.outputs.login }}\`"
+            echo "- Started today before this one: this item ${{ steps.decide.outputs.item_runs_today }}, this repository ${{ steps.decide.outputs.repo_runs_today }} (counted by the Worker; ceilings: dispatch.yaml cloud). This dry run used a slot."
+            echo "- Would start with model \`${{ steps.decide.outputs.model }}\`, at most ${{ steps.decide.outputs.max_turns }} turns and ${{ steps.decide.outputs.timeout_minutes }} minutes."
+            echo "- Repositories this token reaches: $(gh api /installation/repositories --jq '[.repositories[].name] | length') (home, epoch and lab among them: $(gh api /installation/repositories --jq '[.repositories[].name | select(. == "home" or . == "epoch" or . == "lab")] | length') of 3)"
+            if gh project item-list 4 --owner MangroveFutures --limit 5 --format json > p4.json 2> p4.err; then
+              echo "- Project 4 read: **works**, $(jq '.items | length' p4.json) items listed (first five requested)."
+            else
+              echo "- Project 4 read: **failed**: \`$(tr '\n' ' ' < p4.err | cut -c1-300)\`"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check out the item's repository as the agent
+        if: steps.decide.outputs.go == 'true' && !inputs.dry_run
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          token: ${{ env.AGENT_TOKEN }}
+          fetch-depth: 0
+      - name: Give the agent its definition and the skills (kept out of git)
+        if: steps.decide.outputs.go == 'true' && !inputs.dry_run
+        env:
+          AGENT: ${{ steps.item.outputs.agent }}
+        run: |
+          mkdir -p .claude/agents .claude/skills
+          cp -n "$RUNNER_TEMP/home/.claude/agents/$AGENT.md" ".claude/agents/$AGENT.md"
+          cp -rn "$RUNNER_TEMP/home/.claude/skills/." .claude/skills/ || true
+          printf '.claude/agents/\n.claude/skills/\n' >> .git/info/exclude
+          git config user.name "${{ steps.mint.outputs.login }}"
+          git config user.email "${{ steps.mint.outputs.email }}"
+      - name: Note the start time (for the run record)
+        id: clock
+        if: steps.decide.outputs.go == 'true' && !inputs.dry_run
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: Run the agent
+        id: claude
+        if: steps.decide.outputs.go == 'true' && !inputs.dry_run
+        timeout-minutes: ${{ fromJSON(steps.decide.outputs.timeout_minutes) }}
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ env.AGENT_TOKEN }}
+          # Our agents' Apps add the labels as well as Rosie; the action refuses a bot actor unless it is allowed. Named, not "*"
+          # (Feynman, PR 3437, finding 10): "*" also admits any other App with issues write. The App logins are the roster's
+          # slugs (handbook/reference/github-apps/*.json). Whether the action wants the name with or without "[bot]" is not
+          # verified: the first run started by an agent's label decides; a wrong form fails closed (the action refuses the actor).
+          allowed_bots: "mangrovefutures-doug,mangrovefutures-grace,mangrovefutures-lynn,mangrovefutures-cooper,mangrovefutures-feynman,mangrovefutures-codd,mangrovefutures-baye,mangrovefutures-hamilton,mangrovefutures-ashby,mangrovefutures-seddon,mangrovefutures-stafford,mangrovefutures-marker,mangrovefutures-perkins,mangrovefutures-herbert,mangrovefutures-gygax,mangrovefutures-schumpeter,mangrovefutures-bill,mangrovefutures-hopkins,mangrovefutures-rosita,mangrovefutures-yad"
+          prompt: ${{ steps.decide.outputs.brief }}
+          claude_args: >-
+            --agent ${{ steps.item.outputs.agent }}
+            --model ${{ steps.decide.outputs.model }}
+            --max-turns ${{ steps.decide.outputs.max_turns }}
+            --permission-mode ${{ steps.decide.outputs.permission_mode }}
+            --allowedTools "${{ steps.decide.outputs.allowed_tools }}"
+      - name: Record the run (agent, model, turns, minutes, tokens, cost, outcome)
+        if: always() && steps.decide.outputs.go == 'true' && !inputs.dry_run
+        env:
+          EXEC: ${{ steps.claude.outputs.execution_file }}
+          START: ${{ steps.clock.outputs.start }}
+          GH_TOKEN: ${{ env.AGENT_TOKEN }}
+          NUMBER: ${{ steps.item.outputs.number }}
+        run: |
+          elapsed=$(python3 -c "import os,time; s=os.environ.get('START'); print(round((time.time()-int(s))/60,1) if s else '')")
+          args=(--execution-file "$EXEC" --agent "${{ steps.item.outputs.agent }}" --model "${{ steps.decide.outputs.model }}"
+            --max-turns "${{ steps.decide.outputs.max_turns }}" --repo "$GITHUB_REPOSITORY" --item "$NUMBER"
+            --claude-outcome "${{ steps.claude.outcome }}" --timeout-minutes "${{ steps.decide.outputs.timeout_minutes }}"
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --comment-file run-comment.md)
+          [ -n "$elapsed" ] && args+=(--elapsed-minutes "$elapsed")
+          [ "${{ inputs.smoke }}" = "true" ] || [ "${{ inputs.probe }}" = "true" ] && args+=(--smoke)
+          python "$RUNNER_TEMP/home/scripts/cloud_wake.py" record "${args[@]}" | tee agent-run-record.json
+          { echo "### Run record"; echo '```json'; cat agent-run-record.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # The queryable record: a comment on the item, found by its marker. Not fatal if the App cannot comment.
+          gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body-file run-comment.md || echo "::warning::Could not post the run record comment."
+      # The artifact is a record only. The ceilings are counted by the Worker at mint time, not from artifacts.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && steps.decide.outputs.go == 'true' && !inputs.dry_run
+        with:
+          name: agent-run-record-${{ steps.item.outputs.number }}-${{ github.run_id }}
+          path: agent-run-record.json
+          retention-days: 90
+      - name: Say why nothing started
+        if: always() && steps.decide.outputs.go == 'false'
+        env:
+          WHY: ${{ steps.decide.outputs.why }}
+        run: echo "Nothing started - $WHY" | tee -a "$GITHUB_STEP_SUMMARY"
