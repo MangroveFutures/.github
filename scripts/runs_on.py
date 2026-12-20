@@ -84,6 +84,26 @@ def _section(lines: list[str]) -> list[str]:
     return []
 
 
+TRIED = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?tried on\s+(?:\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{4}-\d{2}-\d{2})\b(.*)$", re.IGNORECASE)
+
+
+def tried(body: str) -> bool:
+    """Does the `### Runs on` section carry a "Tried on <date>" line with something after it (step 10 of the refinement
+    routes; home#3687)? The text may follow on the same line or on the lines after. This checks the line exists, not that
+    the try was real. Comments and fenced code are ignored."""
+    section = _section(_lines(body))
+    for i, line in enumerate(section):
+        m = TRIED.match(line)
+        if not m:
+            continue
+        if re.sub(r"[\s*:.,;\-–—]+", "", m.group(1)):
+            return True
+        if any(l.strip() for l in section[i + 1:]):
+            return True
+    return False
+
+
 def _split(value: str) -> list[str]:
     if value.strip().casefold().rstrip(".") in NONE:
         return []
