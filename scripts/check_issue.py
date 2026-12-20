@@ -482,6 +482,11 @@ def check(
                 result.warnings.append(
                     f"no valid `runs-on:` field ({ro.error}). Add `runs-on: cloud|local|ci|ssh|rosie because <reason>` and what it "
                     "must reach (handbook/reference/runs-on.md); pick-up refuses an item without it.")
+            elif ro.runner != "rosie" and not runs_on.tried(body or ""):
+                result.warnings.append(
+                    "the `### Runs on` section has no `Tried on <date>` line (warn-only, step 10 of the refinement routes): say what "
+                    "was tried from the runner and what came back, or `Tried on <date>: nothing to reach beyond the checkout`. "
+                    "A line is not proof the try was real.")
     # Work Lifecycle v1 (home#2403): warn-only, and only for an issue that carries a "Lifecycle: v1" block.
     if stage_comments is not None:
         result.warnings.extend(stage_comments.block_warnings(body or ""))
