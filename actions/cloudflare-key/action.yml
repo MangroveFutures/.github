@@ -1,0 +1,50 @@
+# Cloudflare key (composite action): asks the mangrove-admin Worker for a key that lasts 30 minutes, for one site.
+# Replaces a stored CLOUDFLARE_API_TOKEN secret in a deploy job (home ORG-0068). Place it straight before the deploy step.
+# Every step of a job with `id-token: write` could ask for the key, so build and `npm install` in a separate job without it.
+# The caller's job needs `permissions: id-token: write` and the `environment:` its entry in
+# home services/mangrove-admin/src/cloudflare-sites.json names. The proof sent is GitHub's signed OIDC token
+# (https://docs.github.com/en/actions/concepts/security/openid-connect); nothing secret is stored in the caller.
+# Source: org-dotgithub/actions/cloudflare-key/ in MangroveFutures/home; synced to MangroveFutures/.github (ORG-0001).
+# Used as `uses: MangroveFutures/.github/actions/cloudflare-key@<commit>`. Changing this file is red tier (ORG-0005).
+name: Cloudflare key (30 minutes, one site)
+description: Gets a short-lived Cloudflare key for one approved site; the value is masked and never printed.
+inputs:
+  site:
+    description: The site's name in the approved list, which is its Worker's name
+    required: true
+outputs:
+  key:
+    description: The Cloudflare key, masked in logs. Pass it only to the deploy step.
+    value: ${{ steps.key.outputs.key }}
+  id:
+    description: The key's id. With the SHA-256 of the key as the secret, it signs links to the site's private bucket (R2's S3 API).
+    value: ${{ steps.key.outputs.id }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        SITE: ${{ inputs.site }}
+        WORKER: https://mangrove-admin.rosie-2af.workers.dev
+      run: |
+        set -euo pipefail
+        [[ "$SITE" =~ ^[a-z0-9-]+$ ]] || { echo "::error::site must be a Worker name, not '$SITE'"; exit 1; }
+        [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || { echo "::error::this job needs 'permissions: id-token: write'"; exit 1; }
+        # Headers go in through stdin (-K -), so no token appears in the process list.
+        proof=$(printf 'header = "Authorization: Bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+          curl -fsS --retry 3 --max-time 20 -K - "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=mangrove-admin:cloudflare:${SITE}" | jq -er .value)
+        echo "::add-mask::$proof"
+        # No retry: each run and attempt gets one key, so a second ask would be refused.
+        answer=$(printf 'header = "Authorization: Bearer %s"\n' "$proof" |
+          curl -sS --max-time 60 -K - -X POST -w '\n%{http_code}' "$WORKER/cloudflare/$SITE") || { echo "::error::could not reach the key service"; exit 1; }
+        status=${answer##*$'\n'}; body=${answer%$'\n'*}
+        if [ "$status" != 200 ]; then
+          # A refusal holds a reason and no key; a 404 means this job does not match the approved list.
+          why=$(jq -r '.problem // "no reason given"' <<<"$body" 2>/dev/null || echo "this job does not match the approved list")
+          echo "::error::no Cloudflare key for $SITE ($status): $why"; exit 1
+        fi
+        key=$(jq -er .key <<<"$body")
+        echo "::add-mask::$key"
+        { echo "key=$key"; echo "id=$(jq -er .id <<<"$body")"; } >> "$GITHUB_OUTPUT"
+        echo "Cloudflare key for $SITE, good until $(jq -r .expires_at <<<"$body")"
