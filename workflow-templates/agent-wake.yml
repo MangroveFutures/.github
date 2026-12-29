@@ -3,10 +3,11 @@
 # agent are in handbook/reference/dispatch.yaml (`cloud:`). The same four lines are the starter for epoch and lab
 # (org-dotgithub/workflow-templates/agent-wake.yml).
 #
-# Off until the variable AGENT_WAKE_ENABLED is "true" (organisation or repository variable): label events do nothing
-# before that. A MANUAL RUN IGNORES THE VARIABLE (by design, so the first runs can be throwaways, as hard rule 5 asks), and
-# anyone with write access can start a real, non-dry run: the variable is not a stop for those. Order of throwaway runs:
-# Actions, "Agent wake", Run workflow, issue = the item number: dry_run (default), then smoke (3 turns), then a real run.
+# Off until the variable AGENT_WAKE_ENABLED is "true" (organisation or repository variable): no real run starts before
+# that, by label or by hand. Dry, smoke and probe runs (manual only) ignore the switch, so the machinery can be tried first.
+# Every run also needs `ready` from an allowed setter (scripts/start_gate.py in home; handbook/reference/agent-wake.md).
+# Order of throwaway runs: Actions, "Agent wake", Run workflow, issue = the item number: dry_run (default), then smoke
+# (3 turns), then probe, then switch on for one real run.
 name: Agent wake
 run-name: Agent wake ${{ inputs.issue || github.event.issue.number }}${{ inputs.dry_run == true && ' (dry run)' || inputs.smoke == true && ' (smoke)' || inputs.probe == true && ' (probe)' || '' }}
 on:
