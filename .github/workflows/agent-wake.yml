@@ -241,6 +241,15 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev true
+      # The workflow moves the item on Project 4, not the agent (home#3615; scripts/board.py). Real runs only. If this write
+      # fails the step fails, and the agent step below does not run.
+      - name: Set the item In progress
+        id: start
+        if: steps.decide.outputs.go == 'true' && !inputs.dry_run && !inputs.smoke && !inputs.probe
+        env:
+          GH_TOKEN: ${{ env.AGENT_TOKEN }}
+          NUMBER: ${{ steps.item.outputs.number }}
+        run: python "$RUNNER_TEMP/home/scripts/board.py" start --repo "$GITHUB_REPOSITORY" --item "$NUMBER"
       - name: Run the agent
         id: claude
         if: steps.decide.outputs.go == 'true' && !inputs.dry_run
@@ -266,13 +275,27 @@ jobs:
             --max-turns ${{ steps.decide.outputs.max_turns }}
             --permission-mode ${{ steps.decide.outputs.permission_mode }}
             --allowedTools "${{ steps.decide.outputs.allowed_tools }}"
+      # The agent has a shell, so the copy of home it could reach is not trusted for what runs after it.
+      - name: Fetch a clean copy of home for the closing steps
+        id: closing
+        if: always() && steps.decide.outputs.go == 'true' && !inputs.dry_run
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_SYSTEM: /dev/null
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/closing.XXXXXX")
+          git clone --quiet --depth 1 "https://x-access-token:${AGENT_TOKEN}@github.com/MangroveFutures/home.git" "$dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
       - name: Record the run (agent, model, turns, minutes, tokens, cost, outcome)
+        id: record
         if: always() && steps.decide.outputs.go == 'true' && !inputs.dry_run
         env:
           EXEC: ${{ steps.claude.outputs.execution_file }}
           START: ${{ steps.clock.outputs.start }}
           GH_TOKEN: ${{ env.AGENT_TOKEN }}
           NUMBER: ${{ steps.item.outputs.number }}
+          HOME_COPY: ${{ steps.closing.outputs.dir }}
+          SMOKE_OR_PROBE: ${{ inputs.smoke == true || inputs.probe == true }}
         run: |
           elapsed=$(python3 -c "import os,time; s=os.environ.get('START'); print(round((time.time()-int(s))/60,1) if s else '')")
           args=(--execution-file "$EXEC" --agent "${{ steps.item.outputs.agent }}" --model "${{ steps.decide.outputs.model }}"
@@ -281,10 +304,33 @@ jobs:
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --comment-file run-comment.md)
           [ -n "$elapsed" ] && args+=(--elapsed-minutes "$elapsed")
           [ "${{ inputs.smoke }}" = "true" ] || [ "${{ inputs.probe }}" = "true" ] && args+=(--smoke)
-          python "$RUNNER_TEMP/home/scripts/cloud_wake.py" record "${args[@]}" | tee agent-run-record.json
+          python "$HOME_COPY/scripts/cloud_wake.py" record "${args[@]}" | tee agent-run-record.json
           { echo "### Run record"; echo '```json'; cat agent-run-record.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          # The queryable record: a comment on the item, found by its marker. Not fatal if the App cannot comment.
-          gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body-file run-comment.md || echo "::warning::Could not post the run record comment."
+          # The queryable record: a comment on the item, found by its marker. A real run posts it from the finish step below,
+          # with the board verdict; a smoke or probe run posts it here, and it is not fatal if the App cannot comment.
+          if [ "$SMOKE_OR_PROBE" = "true" ]; then
+            gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body-file run-comment.md || echo "::warning::Could not post the run record comment."
+          fi
+      # However a real run ended (finished, error, turn limit, timeout, cancelled): remove `ready`, set Status from GitHub's
+      # records and the run outcome, post the run record once. A failed write fails the job and is named in its summary.
+      - name: Move the item on (release used up, Status, run record)
+        id: finish
+        if: always() && steps.decide.outputs.go == 'true' && !inputs.dry_run && !inputs.smoke && !inputs.probe
+        env:
+          GH_TOKEN: ${{ env.AGENT_TOKEN }}
+          NUMBER: ${{ steps.item.outputs.number }}
+          HOME_COPY: ${{ steps.closing.outputs.dir }}
+          NEXT_BEFORE: ${{ steps.decide.outputs.next_before_line }}
+          NEXT_BEFORE_ERROR: ${{ steps.decide.outputs.next_before_error }}
+          RUN_LOGIN: ${{ steps.mint.outputs.login }}
+        run: |
+          if [ ! -f "$HOME_COPY/scripts/board.py" ]; then
+            # No clean copy: still use the release up, then fail.
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels/ready" > /dev/null || echo "::error::could not remove the \`ready\` label"
+            echo "::error::No clean copy of home, so no Status was set and no run record posted." ; exit 1
+          fi
+          python -E -s "$HOME_COPY/scripts/board.py" finish --repo "$GITHUB_REPOSITORY" --item "$NUMBER" --record-file agent-run-record.json \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       # The artifact is a record only. The ceilings are counted by the Worker at mint time, not from artifacts.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.decide.outputs.go == 'true' && !inputs.dry_run
