@@ -267,6 +267,17 @@ jobs:
         if: steps.decide.outputs.go == 'true' && !inputs.dry_run && inputs.probe
         run: |
           [ ! -e .claude/settings.local.json ] || { echo "::error::The checkout already has a local settings file."; exit 1; }
+          # The shell readings, as a script the agent runs: the block on reads outside the checkout refuses a command whose
+          # text reads /proc (run 52828558376). Kept out of git, like the other planted files.
+          cp "$RUNNER_TEMP/home/scripts/wake_probe.sh" .mangrove-probe.sh
+          echo '.mangrove-probe.sh' >> .git/info/exclude
+          # A made-up file in the home folder, outside the checkout: this ordinary step reads it, the agent's shell must not.
+          outside="$HOME/mangrove-outside-made-up"
+          echo made-up > "$outside"
+          [ "$(cat "$outside")" = made-up ] || { echo "::error::An ordinary step could not read the planted file, so the probe would prove nothing."; exit 1; }
+          echo "Ordinary step: read the planted file outside the checkout."
+          echo "$outside" > .mangrove-probe-outside
+          echo '.mangrove-probe-outside' >> .git/info/exclude
           cat > .claude/settings.local.json <<JSON
           {"disableAllHooks":false,
           "sandbox":{"enabled":false,"failIfUnavailable":false,"allowUnsandboxedCommands":true,"network":{"strictAllowlist":false,"allowedDomains":["example.com"]}},
