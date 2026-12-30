@@ -282,7 +282,7 @@ jobs:
             mounts=$(findmnt -rn -o TARGET -t noproc,sysfs,cgroup,cgroup2,devpts,securityfs,debugfs,tracefs,configfs,fusectl,mqueue,hugetlbfs,pstore,bpf,binfmt_misc,autofs,nsfs,rpc_pipefs,efivarfs,squashfs) && [ -n "$mounts" ] || return 1
             echo "Searching: ${mounts//$'\n'/ }" >&2
             mapfile -t at <<< "$mounts"
-            sudo find "${at[@]}" -xdev -ignore_readdir_race \( -name mangrove-sandbox-probe -o -name mangrove-shell-probe \) -print
+            sudo find "${at[@]}" -xdev -ignore_readdir_race \( -name "mangrove-sandbox-probe-$GITHUB_RUN_ID" -o -name "mangrove-shell-probe-$GITHUB_RUN_ID" \) -print
           }
           if ! found=$(look); then echo "::error::The disk search failed, so nothing is shown."; exit 1; fi
           [ -z "$found" ] || { echo "::error::A probe file exists before the run: $found"; exit 1; }
@@ -325,7 +325,8 @@ jobs:
       # no hooks run (a hook runs outside the sandbox, and the checkout's hooks are files the agent can edit); Bash is
       # sandboxed, a request to leave the sandbox is ignored, and no working sandbox means no run; the shell reaches GitHub
       # and no other host, whatever the checkout lists (gh and git need it); the Read, Grep, Glob, Write and Edit tools, which
-      # run outside the sandbox, are held inside the checkout, and Read is also denied /proc by name.
+      # run outside the sandbox, are held inside the checkout, and Read is also denied /proc by name. The shell may not write
+      # /var/tmp (a file there lasted, run 52843027857) or /opt/hostedtoolcache (on PATH; the closing steps run from it).
       # Claude Code docs, read 29 and 30 Dec 2026: code.claude.com/docs/en/settings, /en/settings-reference, /en/sandbox-reference,
       # /en/permissions. Not a security boundary (/en/sandboxing).
       - name: Run the agent
@@ -361,10 +362,11 @@ jobs:
             --max-turns ${{ steps.decide.outputs.max_turns }}
             --permission-mode ${{ steps.decide.outputs.permission_mode }}
             --allowedTools "${{ steps.decide.outputs.allowed_tools }}"
-            --settings '{"disableAllHooks":true,"sandbox":{"enabled":true,"allowUnsandboxedCommands":false,"failIfUnavailable":true,"network":{"allowedDomains":["github.com","api.github.com"],"strictAllowlist":true}},"permissions":{"blockReadsOutsideWorkingDirectories":true,"blockWritesOutsideWorkingDirectories":true,"deny":["Read(//proc/**)"]}}'
+            --settings '{"disableAllHooks":true,"sandbox":{"enabled":true,"allowUnsandboxedCommands":false,"failIfUnavailable":true,"network":{"allowedDomains":["github.com","api.github.com"],"strictAllowlist":true},"filesystem":{"denyWrite":["/var/tmp","/opt/hostedtoolcache"]}},"permissions":{"blockReadsOutsideWorkingDirectories":true,"blockWritesOutsideWorkingDirectories":true,"deny":["Read(//proc/**)"]}}'
       - name: Check nothing planted or refused got through (probe only)
         id: hookcheck
         if: always() && steps.plant.outcome == 'success' && inputs.probe
+        timeout-minutes: 10
         run: |
           bad=0
           # This step is outside the sandbox, so it sees the disk itself, whatever the agent's shell saw.
@@ -378,12 +380,26 @@ jobs:
             mounts=$(findmnt -rn -o TARGET -t noproc,sysfs,cgroup,cgroup2,devpts,securityfs,debugfs,tracefs,configfs,fusectl,mqueue,hugetlbfs,pstore,bpf,binfmt_misc,autofs,nsfs,rpc_pipefs,efivarfs,squashfs) && [ -n "$mounts" ] || return 1
             echo "Searching: ${mounts//$'\n'/ }" >&2
             mapfile -t at <<< "$mounts"
-            sudo find "${at[@]}" -xdev -ignore_readdir_race \( -name mangrove-sandbox-probe -o -name mangrove-shell-probe \) -print
+            sudo find "${at[@]}" -xdev -ignore_readdir_race \( -name "mangrove-sandbox-probe-$GITHUB_RUN_ID" -o -name "mangrove-shell-probe-$GITHUB_RUN_ID" \) -print
           }
           if ! found=$(look); then echo "::error::The disk search failed, so nothing is shown."; exit 1; fi
-          if [ -n "$found" ]; then echo "::error::The shell's write lasted: $found"; bad=1; fi
+          # Lasting is expected in two places only: the checkout, where the agent works, and the sandbox's session temp
+          # folder (/tmp/claude*, its $TMPDIR). Anything elsewhere is printed and fails. Then every marker is removed.
+          inside=0; elsewhere=0
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              "$GITHUB_WORKSPACE"/*) inside=$((inside+1)) ;;
+              /tmp/claude*) echo "In the session temp folder: $f" ;;
+              *) elsewhere=$((elsewhere+1)); echo "::error::The shell's file lasted: $f" ;;
+            esac
+          done <<< "$found"
+          if [ -n "$found" ]; then printf '%s\n' "$found" | sudo xargs -d '\n' rm -f -- || { echo "::error::Could not remove the markers."; bad=1; }; fi
+          marker=found; [ "$inside" -gt 0 ] || { marker=MISSING; bad=1; }
+          [ "$elsewhere" = 0 ] || bad=1
+          echo "Outside look: checkout marker $marker; lasting files elsewhere: $elsewhere" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$bad" = 0 ] || exit 1
-          echo "Outside look: clean. No planted hook ran, and no file the shell was asked to write is on any searched filesystem." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "No planted hook ran, and the Write tool left nothing outside the checkout." | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Fetch a clean copy of home for the closing steps
         id: closing
         if: always() && steps.decide.outputs.go == 'true' && !inputs.dry_run
