@@ -64,7 +64,9 @@ env:
   OIDC_AUDIENCE: mangrove-admin
 jobs:
   wake:
-    runs-on: ubuntu-latest
+    # Pinned (home#3615, Baye): on ubuntu 26.04 an AppArmor profile for bwrap, on by default, stops Claude Code's sandbox from
+    # starting its helper. Do not move to ubuntu-latest without reading "The runner image" in handbook/reference/agent-wake.md.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60   # a ceiling; the real limit per run is cloud.timeout_minutes in dispatch.yaml, set on the Claude step
     # One run per item at a time. A per-repository group would drop all but one waiting run (GitHub keeps one pending), so it is per item.
     concurrency:
@@ -241,6 +243,11 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev true
+          # The sandbox needs a second user namespace inside bubblewrap's; the check above cannot see that.
+          if ! bwrap --ro-bind / / --unshare-user --unshare-pid --proc /proc --dev /dev unshare -Ur true; then
+            echo "::error::This runner image refuses a nested user namespace, so Claude Code's sandbox cannot run its commands. Nothing was started. See 'The runner image' in handbook/reference/agent-wake.md."
+            exit 1
+          fi
       # The workflow moves the item on Project 4, not the agent (home#3615; scripts/board.py). Real runs only. If this write
       # fails the step fails, and the agent step below does not run.
       - name: Set the item In progress
